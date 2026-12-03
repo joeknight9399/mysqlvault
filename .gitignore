@@ -1,0 +1,20 @@
+# Compiled binaries and release artifacts
+/bin/
+/build/bin/
+/build/deb/
+/dist/
+*.deb
+*.exe
+*.tmp
+
+# Frontend dependencies and build output
+/frontend/node_modules/
+/frontend/dist/
+
+# Local runtime state and test backups
+*.db
+*.db-wal
+*.db-shm
+*.mvault
+*.sql.gz
+.env
