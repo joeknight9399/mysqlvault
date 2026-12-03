@@ -34,20 +34,30 @@ for target in "${TARGETS[@]}"; do
     go build -trimpath -ldflags="${LDFLAGS}" -o "${DIST_DIR}/${OUT_NAME}" ./cmd/mysqlvault
 done
 
-# Build Ubuntu/Debian .deb package (also builds frontend + desktop GUI binary)
+# Build Ubuntu/Debian .deb package (also builds frontend + Linux desktop GUI binary)
 ./scripts/package-deb.sh "${SEMVER}"
 
 ARCH="$(dpkg --print-architecture)"
 cp "build/bin/mysqlvault-desktop" "${DIST_DIR}/mysqlvault-desktop-${VERSION}-linux-${ARCH}"
 cp "dist/mysqlvault_${SEMVER}_${ARCH}.deb" "${DIST_DIR}/"
 
+echo "==> Building Desktop GUI (Windows x86_64)..."
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -tags "desktop,production" -trimpath \
+  -ldflags "-H windowsgui ${LDFLAGS}" \
+  -o "${DIST_DIR}/mysqlvault-desktop-${VERSION}-windows-amd64.exe" \
+  ./cmd/mysqlvault-desktop
+
 if [ -f "docs/CLI_MANUAL.md" ]; then
   cp "docs/CLI_MANUAL.md" "${DIST_DIR}/CLI_MANUAL.md"
 fi
 
 echo "==> Generating SHA-256 checksums..."
-(cd "${DIST_DIR}" && sha256sum mysqlvault* CLI_MANUAL.md 2>/dev/null || sha256sum mysqlvault* > SHA256SUMS.txt)
-(cd "${DIST_DIR}" && sha256sum mysqlvault* > SHA256SUMS.txt)
+(
+  cd "${DIST_DIR}"
+  rm -f SHA256SUMS.txt
+  sha256sum * > SHA256SUMS.txt
+)
 
 echo "==> Release bundle ready in ${DIST_DIR}:"
 ls -lh "${DIST_DIR}"

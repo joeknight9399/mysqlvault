@@ -33,14 +33,14 @@ jobs:
       - name: Install Linux GTK3 & WebKit2GTK dependencies
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
-      - name: Run full Linux CLI, Desktop & .deb release script
+      - name: Run Linux CLI, Desktop & .deb release script
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           chmod +x scripts/package-deb.sh scripts/release.sh
           ./scripts/release.sh "${TAG}"
           mkdir -p artifacts
           cp -r "dist/${TAG}/"* artifacts/
-          rm -f artifacts/SHA256SUMS.txt
+          rm -f artifacts/SHA256SUMS.txt artifacts/mysqlvault-desktop-*-windows-amd64.exe
 
       - uses: actions/upload-artifact@v4
         with:
@@ -62,16 +62,47 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+      - name: Build frontend SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
 
       - name: Build macOS Universal Desktop App (.app)
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          wails build -platform darwin/universal -trimpath -ldflags "-s -w -X main.version=${TAG}"
-          mkdir -p artifacts
-          ditto -c -k --keepParent build/bin/mysqlvault-desktop.app "artifacts/mysqlvault-desktop-${TAG}-macos-universal.zip"
+          LDFLAGS="-s -w -X main.version=${TAG}"
+          mkdir -p build/bin/MySQLVault.app/Contents/MacOS build/bin/MySQLVault.app/Contents/Resources artifacts
+
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 \
+            go build -tags "desktop,production" -trimpath -ldflags="${LDFLAGS}" \
+            -o build/bin/mysqlvault-amd64 ./cmd/mysqlvault-desktop
+
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+            go build -tags "desktop,production" -trimpath -ldflags="${LDFLAGS}" \
+            -o build/bin/mysqlvault-arm64 ./cmd/mysqlvault-desktop
+
+          lipo -create -output build/bin/MySQLVault.app/Contents/MacOS/mysqlvault-desktop \
+            build/bin/mysqlvault-amd64 build/bin/mysqlvault-arm64
+
+          cp build/appicon.png build/bin/MySQLVault.app/Contents/Resources/appicon.png
+          cat > build/bin/MySQLVault.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>mysqlvault-desktop</string>
+            <key>CFBundleIdentifier</key><string>io.github.joeknight9399.mysqlvault</string>
+            <key>CFBundleName</key><string>MySQLVault</string>
+            <key>CFBundleVersion</key><string>${TAG#v}</string>
+            <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          ditto -c -k --keepParent build/bin/MySQLVault.app "artifacts/mysqlvault-desktop-${TAG}-macos-universal.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -93,17 +124,22 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+      - name: Build frontend SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
 
       - name: Build Windows x64 Desktop App (.exe)
         shell: bash
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          wails build -platform windows/amd64 -trimpath -ldflags "-s -w -X main.version=${TAG}"
           mkdir -p artifacts
-          cp build/bin/mysqlvault-desktop.exe "artifacts/mysqlvault-desktop-${TAG}-windows-amd64.exe"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -tags "desktop,production" -trimpath \
+            -ldflags "-H windowsgui -s -w -X main.version=${TAG}" \
+            -o "artifacts/mysqlvault-desktop-${TAG}-windows-amd64.exe" \
+            ./cmd/mysqlvault-desktop
 
       - uses: actions/upload-artifact@v4
         with:
