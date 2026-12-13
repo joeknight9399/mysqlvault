@@ -1,5 +1,10 @@
 # MySQLVault
 
+[![Release](https://img.shields.io/github/v/release/joeknight9399/mysqlvault?color=10b981&label=release)](https://github.com/joeknight9399/mysqlvault/releases/latest)
+[![Go Version](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-334155)](https://github.com/joeknight9399/mysqlvault/releases)
+[![License](https://img.shields.io/github/license/joeknight9399/mysqlvault?color=64748b)](LICENSE)
+
 > **Your data deserves a safety net.**
 
 **MySQLVault** is a standalone, cross-platform MySQL backup, verification, and recovery utility built in Go. It ships as both a zero-dependency **Command-Line Interface (`mysqlvault`)** and a native **Desktop Workbench (`mysqlvault-desktop`)** powered by Wails v2 and React—operating over a shared pure-Go streaming engine without requiring external `mysqldump` or `mysql` client binaries.
@@ -20,42 +25,56 @@
 - **Streaming Restoration & Remapping:** Tokenizes multi-line SQL statements and `DELIMITER` blocks in bounded memory, supports `--target-db` schema cloning, and enforces pre-flight collision checks (`--force`).
 - **OS-Native Credential Vault:** Passwords and scheduled encryption passphrases are stored in the native OS keyring (`Secret Service` / `KWallet` on Linux, macOS Keychain, Windows Credential Manager) and redacted from structured logs.
 - **Automated Cron Scheduling & Retention:** Built-in UTC cron scheduler and `mysqlvault daemon` (`systemd` user service included) with `KeepLast` and `MaxAgeDays` pruning.
-- **Unified CLI & Desktop GUI:** Both interfaces share the same embedded SQLite ledger (`~/.config/mysqlvault/state.db`) and OS keyring.
+- **Unified CLI & Desktop GUI:** Both interfaces share the same embedded SQLite ledger and OS keyring (`~/.config/mysqlvault/` on Linux, `~/Library/Application Support/MySQLVault/` on macOS, `%APPDATA%\MySQLVault\` on Windows).
 
 ---
 
 ## Installation
 
-### Ubuntu / Debian (`.deb` Package)
+### Download Pre-Built Releases
 
-Install the pre-built `.deb` package (includes `/usr/bin/mysqlvault`, `/usr/bin/mysqlvault-desktop`, desktop launcher, application icons, and the `systemd` user unit):
+Grab the latest pre-compiled binaries and installers directly from **[GitHub Releases](https://github.com/joeknight9399/mysqlvault/releases/latest)**:
+
+| Platform & Preference | Release Asset | Notes |
+| :--- | :--- | :--- |
+| **Ubuntu / Debian (GUI + CLI + Daemon)** | `mysqlvault_1.0.0_amd64.deb` | Installs `/usr/bin/mysqlvault`, `/usr/bin/mysqlvault-desktop`, app menu icon & `systemd` unit |
+| **Windows (64-bit)** — Desktop App | `mysqlvault-desktop-v1.0.0-windows-amd64.exe` | Standalone Wails desktop workbench |
+| **Windows (64-bit)** — Terminal CLI | `mysqlvault-v1.0.0-windows-amd64.exe` | Standalone CLI & background scheduler |
+| **Linux (x64)** — Desktop App | `mysqlvault-desktop-v1.0.0-linux-amd64` | Standalone desktop binary (`chmod +x` before running) |
+| **Linux (x64 / ARM64)** — Terminal CLI | `mysqlvault-v1.0.0-linux-amd64` / `linux-arm64` | Zero-dependency server & workstation binary |
+| **macOS (Apple Silicon `M1`–`M4`)** — CLI | `mysqlvault-v1.0.0-darwin-arm64` | Standalone CLI & daemon for Apple Silicon Macs |
+| **macOS (Intel)** — CLI | `mysqlvault-v1.0.0-darwin-amd64` | Standalone CLI & daemon for Intel Macs |
+
+#### Ubuntu / Debian `.deb` Install
 
 ```bash
-sudo apt install ./dist/v1.0.0/mysqlvault_1.0.0_amd64.deb
-```
+sudo apt install ./mysqlvault_1.0.0_amd64.deb
 
-### Build from Source
+Verify Download Checksums (SHA256SUMS.txt)
+Bash
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
 
-**Prerequisites:** Go 1.23+, Node.js 20+ (for the desktop frontend), and `libgtk-3-dev` / `libwebkit2gtk-4.1-dev` on Linux.
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+Build from Source
+Prerequisites: Go 1.23+, Node.js 20+ (for the desktop frontend), and libgtk-3-dev / libwebkit2gtk-4.1-dev on Linux.
 
-```bash
+Bash
+git clone [https://github.com/joeknight9399/mysqlvault.git](https://github.com/joeknight9399/mysqlvault.git)
+cd mysqlvault
+
 # Build CLI only (CGO_ENABLED=0)
 make build-cli
 
 # Build Desktop GUI (Wails v2 + React)
 make build-desktop
 
-# Build full v1.0.0 cross-platform release bundle + Ubuntu .deb
+# Build full cross-platform release bundle + Ubuntu .deb
 make release VERSION=v1.0.0
-```
-
----
-
-## Quickstart
-
-### Command-Line Interface (`mysqlvault`)
-
-```bash
+Quickstart
+Command-Line Interface (mysqlvault)
+Bash
 # 1. Register and test a MySQL server profile (password stored in OS keyring)
 mysqlvault connect add \
   --name prod-db \
@@ -82,24 +101,19 @@ mysqlvault restore \
   --file ~/MySQLVault/backups/app_production_20261203_224131.mvault \
   --conn prod-db \
   --target-db app_staging
-```
+See docs/CLI_MANUAL.md for the complete command reference, exit codes, JSON automation recipes, and environment variables.
 
-See [`docs/CLI_MANUAL.md`](docs/CLI_MANUAL.md) for the complete command reference, exit codes, JSON automation recipes, and environment variables.
+Desktop Workbench (mysqlvault-desktop)
+Launch MySQLVault from your application menu or run:
 
-### Desktop Workbench (`mysqlvault-desktop`)
-
-Launch **MySQLVault** from your application menu or run:
-
-```bash
+Bash
 mysqlvault-desktop
-```
+Keyboard Navigation: Switch views rapidly with Alt+1 through Alt+6 (Overview & History, Connections, Create Backup, Restore, Verify Integrity, Schedules).
 
-- **Keyboard Navigation:** Switch views rapidly with `Alt+1` through `Alt+6` (Overview & History, Connections, Create Backup, Restore, Verify Integrity, Schedules).
-- **Archive Inspector:** Click any row in **Overview & History** to inspect file paths, copy SHA-256 digests, or trigger 1-click verification and restoration.
+Archive Inspector: Click any row in Overview & History to inspect file paths, copy SHA-256 digests, or trigger 1-click verification and restoration.
 
-### Automated Background Scheduler (`systemd`)
-
-```bash
+Automated Background Scheduler (systemd)
+Bash
 # Register a nightly schedule with retention pruning
 mysqlvault schedule add \
   --name nightly-prod \
@@ -112,15 +126,10 @@ mysqlvault schedule add \
 
 # Enable the background daemon
 systemctl --user enable --now mysqlvault.service
-```
+Architecture Overview
+MySQLVault follows a Hexagonal (Ports & Adapters) layout:
 
----
-
-## Architecture Overview
-
-MySQLVault follows a **Hexagonal (Ports & Adapters)** layout:
-
-```text
+Plaintext
 mysqlvault/
 ├── cmd/
 │   ├── mysqlvault/            # Cobra CLI & headless scheduler daemon
@@ -147,22 +156,20 @@ mysqlvault/
 ├── frontend/                  # React 18 + TypeScript + Tailwind CSS desktop UI
 ├── docs/                      # CLI User Manual (CLI_MANUAL.md)
 └── scripts/                   # Icon generator, .deb packager & release scripts
-```
-
----
-
-## Testing
-
-```bash
+Testing
+Bash
 # Run race-detector unit tests
 make test
 
 # Run live / Testcontainers integration suite (MySQL 5.7, 8.0, 8.4)
 make test-integration
-```
+License
+Open-source software. See LICENSE for details.
 
----
 
-## License
+Once saved, push it to `main`:
 
-Open-source software. See `LICENSE` for details.
+```fish
+git add README.md
+git commit -m "Update README with v1.0.0 download guide and release badges"
+git push origin main

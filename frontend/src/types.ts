@@ -34,6 +34,44 @@ export interface DatabaseInfo {
   has_non_innodb: boolean;
 }
 
+export interface TableInfo {
+  name: string;
+  type: string;
+  engine: string;
+  row_estimate: number;
+  data_length: number;
+  auto_increment?: number;
+}
+
+export interface ColumnInfo {
+  name: string;
+  data_type: string;
+  column_type: string;
+  nullable: boolean;
+  key: string;
+  default_val?: string;
+  extra?: string;
+}
+
+export interface QueryRequest {
+  database?: string;
+  sql: string;
+  max_rows?: number;
+}
+
+export interface QueryResult {
+  kind: 'rows' | 'exec';
+  columns?: string[];
+  column_types?: string[];
+  rows?: any[][];
+  rows_returned: number;
+  truncated: boolean;
+  rows_affected: number;
+  last_insert_id?: number;
+  duration_ms: number;
+  executed_sql: string;
+}
+
 export interface ExportRequest {
   databases: string[];
   format: BackupFormat;

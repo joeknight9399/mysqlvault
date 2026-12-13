@@ -115,7 +115,7 @@ func (b *DesktopBridge) SelectBackupFile() (string, error) {
 	})
 }
 
-// --- Connection & Discovery ---
+// --- Connection & Schema Discovery ---
 
 func (b *DesktopBridge) ListConnections() ([]domain.Connection, error) {
 	return b.svc.ListConnections(b.opContext())
@@ -136,6 +136,18 @@ func (b *DesktopBridge) RemoveConnection(name string) error {
 
 func (b *DesktopBridge) ListDatabases(connName string) ([]domain.DatabaseInfo, error) {
 	return b.svc.ListDatabases(b.opContext(), connName)
+}
+
+func (b *DesktopBridge) ListTables(connName, dbName string) ([]domain.TableInfo, error) {
+	return b.svc.ListTables(b.opContext(), connName, dbName)
+}
+
+func (b *DesktopBridge) DescribeTable(connName, dbName, tableName string) ([]domain.ColumnInfo, error) {
+	return b.svc.DescribeTable(b.opContext(), connName, dbName, tableName)
+}
+
+func (b *DesktopBridge) ExecuteQuery(connName string, req domain.QueryRequest) (*domain.QueryResult, error) {
+	return b.svc.ExecuteQuery(b.opContext(), connName, req)
 }
 
 // --- Asynchronous Backup & Restore ---
