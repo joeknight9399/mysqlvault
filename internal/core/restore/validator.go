@@ -13,7 +13,7 @@ import (
 	"github.com/mysqlvault/mysqlvault/internal/core/mvault"
 )
 
-const preflightScanLimitBytes = 512 * 1024
+const preflightScanLimitBytes = 2 * 1024 * 1024 // Scan up to 2 MiB of SQL stream for database & table headers
 
 func DetectBackupFormat(filePath string) (domain.BackupFormat, error) {
 	lower := strings.ToLower(filePath)
@@ -55,36 +55,73 @@ func PreflightRestore(ctx context.Context, db *sql.DB, req domain.RestoreRequest
 	}
 	defer f.Close()
 
-	var detected []string
-	switch format {
-	case domain.FormatSQL:
-		detected = scanSQLDatabases(ctx, io.LimitReader(f, preflightScanLimitBytes))
-	case domain.FormatSQLGz:
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid gzip header: %v", domain.ErrInvalidArchiveFormat, err)
+	detectedDBSet := make(map[string]bool)
+	detectedTableSet := make(map[string]bool)
+	var detectedDBs []string
+	var detectedTables []string
+
+	addDB := func(dbName string) {
+		lower := strings.ToLower(dbName)
+		if dbName != "" && !detectedDBSet[lower] {
+			detectedDBSet[lower] = true
+			detectedDBs = append(detectedDBs, dbName)
 		}
-		defer gz.Close()
-		detected = scanSQLDatabases(ctx, io.LimitReader(gz, preflightScanLimitBytes))
+	}
+	addTable := func(tblName string) {
+		lower := strings.ToLower(tblName)
+		if tblName != "" && !detectedTableSet[lower] {
+			detectedTableSet[lower] = true
+			detectedTables = append(detectedTables, tblName)
+		}
+	}
+
+	switch format {
 	case domain.FormatMVault:
 		hdr, err := mvault.InspectHeader(f)
 		if err != nil {
 			return nil, err
 		}
+		report.HeaderValid = true
 		report.Encrypted = hdr.Encrypted
-		for _, dbItem := range hdr.Manifest.Databases {
-			detected = append(detected, dbItem.Name)
+		for _, dbm := range hdr.Manifest.Databases {
+			addDB(dbm.Name)
+			for _, t := range dbm.Tables {
+				addTable(t)
+			}
 		}
+
+	case domain.FormatSQL, domain.FormatSQLGz:
+		var sqlReader io.Reader = f
+		if format == domain.FormatSQLGz {
+			gz, err := gzip.NewReader(f)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid gzip header: %v", domain.ErrInvalidArchiveFormat, err)
+			}
+			defer gz.Close()
+			sqlReader = gz
+		}
+
+		limited := io.LimitReader(sqlReader, preflightScanLimitBytes)
+		_ = StreamStatements(ctx, limited, func(stmt string) error {
+			if dbName, ok := extractDatabaseNameFromDirective(stmt); ok {
+				addDB(dbName)
+			}
+			if tblName, ok := extractTableNameFromStatement(stmt); ok {
+				addTable(tblName)
+			}
+			return nil
+		})
+		report.HeaderValid = true
 	}
 
-	report.HeaderValid = true
-	report.DetectedDatabases = detected
+	report.DetectedDatabases = detectedDBs
+	report.DetectedTables = detectedTables
 
-	if req.TargetDB != "" && len(detected) > 1 {
-		return nil, fmt.Errorf("target database remapping (--target-db) is only supported for single-database backups (found %d databases)", len(detected))
+	if req.TargetDB != "" && len(detectedDBs) > 1 {
+		return nil, fmt.Errorf("target database remapping (--target-db) is only supported for single-database backups (found %d databases)", len(detectedDBs))
 	}
 
-	targetNames := detected
+	targetNames := detectedDBs
 	if req.TargetDB != "" {
 		targetNames = []string{req.TargetDB}
 	}
@@ -105,22 +142,6 @@ func PreflightRestore(ctx context.Context, db *sql.DB, req domain.RestoreRequest
 	}
 
 	return report, nil
-}
-
-func scanSQLDatabases(ctx context.Context, r io.Reader) []string {
-	detectedSet := make(map[string]bool)
-	var detected []string
-	_ = StreamStatements(ctx, r, func(stmt string) error {
-		if dbName, ok := extractDatabaseNameFromDirective(stmt); ok {
-			lower := strings.ToLower(dbName)
-			if !detectedSet[lower] {
-				detectedSet[lower] = true
-				detected = append(detected, dbName)
-			}
-		}
-		return nil
-	})
-	return detected
 }
 
 func findExistingDatabases(ctx context.Context, db *sql.DB, candidates []string) ([]string, error) {
@@ -173,6 +194,71 @@ func extractDatabaseNameFromDirective(stmt string) (string, bool) {
 	return "", false
 }
 
+// extractTableNameFromStatement identifies table-scoped DDL/DML statements for selective restore & preflight inspection.
+func extractTableNameFromStatement(stmt string) (string, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	upper := strings.ToUpper(trimmed)
+
+	prefixes := []struct {
+		prefix   string
+		optional string
+	}{
+		{"DROP TABLE", "IF EXISTS"},
+		{"CREATE TABLE", "IF NOT EXISTS"},
+		{"INSERT INTO", ""},
+		{"INSERT IGNORE INTO", ""},
+		{"REPLACE INTO", ""},
+		{"ALTER TABLE", ""},
+		{"TRUNCATE TABLE", ""},
+		{"LOCK TABLES", ""},
+	}
+
+	for _, p := range prefixes {
+		if strings.HasPrefix(upper, p.prefix) {
+			nextCharIdx := len(p.prefix)
+			if nextCharIdx < len(upper) {
+				ch := upper[nextCharIdx]
+				if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '`' {
+					continue
+				}
+			}
+			rest := strings.TrimSpace(trimmed[len(p.prefix):])
+			if p.optional != "" {
+				restUp := strings.ToUpper(rest)
+				if strings.HasPrefix(restUp, p.optional) {
+					rest = strings.TrimSpace(rest[len(p.optional):])
+				}
+			}
+			return parseLeadingTableIdentifier(rest)
+		}
+	}
+	return "", false
+}
+
+func isNonTableSchemaObjectStatement(stmt string) bool {
+	trimmed := strings.TrimSpace(stmt)
+	upper := strings.ToUpper(trimmed)
+	for _, kw := range []string{
+		"CREATE VIEW",
+		"CREATE OR REPLACE VIEW",
+		"CREATE ALGORITHM=",
+		"DROP VIEW",
+		"CREATE TRIGGER",
+		"DROP TRIGGER",
+		"CREATE PROCEDURE",
+		"DROP PROCEDURE",
+		"CREATE FUNCTION",
+		"DROP FUNCTION",
+		"CREATE EVENT",
+		"DROP EVENT",
+	} {
+		if strings.HasPrefix(upper, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseLeadingIdentifier(s string) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -190,4 +276,37 @@ func parseLeadingIdentifier(s string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSuffix(fields[0], ";"), true
+}
+
+func parseLeadingTableIdentifier(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	// Support optional schema prefix: `db`.`table` or db.table
+	first, ok := parseLeadingIdentifier(s)
+	if !ok {
+		return "", false
+	}
+	if strings.Contains(first, ".") {
+		parts := strings.Split(first, ".")
+		last := strings.Trim(parts[len(parts)-1], "`")
+		return last, last != ""
+	}
+	// Advance past first identifier to check for dot qualifier
+	var rest string
+	if s[0] == '`' {
+		end := strings.IndexByte(s[1:], '`')
+		rest = strings.TrimSpace(s[end+2:])
+	} else {
+		rest = strings.TrimSpace(s[len(first):])
+	}
+	if strings.HasPrefix(rest, ".") {
+		return parseLeadingIdentifier(strings.TrimSpace(rest[1:]))
+	}
+	// Strip trailing parenthesis if e.g. INSERT INTO users(id, name)
+	if parenIdx := strings.IndexByte(first, '('); parenIdx > 0 {
+		first = first[:parenIdx]
+	}
+	return first, first != ""
 }

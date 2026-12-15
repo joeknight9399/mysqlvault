@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/mysqlvault/mysqlvault/internal/core/domain"
 )
 
 const DefaultMaxPacketBytes = 4 * 1024 * 1024 // 4 MiB
@@ -36,6 +38,37 @@ func FormatSQLValue(raw sql.RawBytes, dbTypeName string) string {
 	}
 
 	return escapeSQLString(raw)
+}
+
+func FormatMaskedSQLValue(raw sql.RawBytes, dbTypeName string, rule *domain.CompiledMaskRule) string {
+	if rule == nil {
+		return FormatSQLValue(raw, dbTypeName)
+	}
+	if raw == nil {
+		return "NULL"
+	}
+	masked, isNull := rule.Apply(raw)
+	if isNull || masked == nil {
+		return "NULL"
+	}
+	upperType := strings.ToUpper(dbTypeName)
+	if isNumericType(upperType) && isNumericLiteral(masked) {
+		return string(masked)
+	}
+	return escapeSQLString(masked)
+}
+
+func isNumericLiteral(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for i, c := range b {
+		if (c >= '0' && c <= '9') || c == '.' || (i == 0 && (c == '-' || c == '+')) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isBinaryType(t string) bool {

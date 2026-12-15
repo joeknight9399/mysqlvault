@@ -51,6 +51,8 @@ func RestoreFromFile(
 		}
 	}
 
+	tableFilter := domain.NewTableFilter(req.IncludeTables, req.ExcludeTables)
+
 	f, err := os.Open(req.FilePath)
 	if err != nil {
 		return nil, fmt.Errorf("open backup file: %w", err)
@@ -59,6 +61,7 @@ func RestoreFromFile(
 
 	counter := &countingReader{r: f}
 	var sqlStream io.Reader = counter
+	var mvReader *mvault.StreamReader
 
 	switch preflight.DetectedFormat {
 	case domain.FormatSQLGz:
@@ -69,13 +72,14 @@ func RestoreFromFile(
 		defer gz.Close()
 		sqlStream = gz
 	case domain.FormatMVault:
-		mvReader, err := mvault.NewStreamReader(counter, req.Passphrase)
+		mvReader, err = mvault.NewStreamReader(counter, req.Passphrase)
 		if err != nil {
 			return nil, err
 		}
 		sqlStream = mvReader
 	}
 
+	// Pin a single MySQL session so session pragmas (FOREIGN_KEY_CHECKS, SQL_MODE, USE db) persist.
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: acquire session connection: %v", domain.ErrConnectionFailed, err)
@@ -111,7 +115,6 @@ func RestoreFromFile(
 	}()
 
 	var executed int64
-	ansiQuotesEnabled := false
 	currentDB := req.TargetDB
 	if currentDB == "" && len(preflight.DetectedDatabases) > 0 {
 		currentDB = preflight.DetectedDatabases[0]
@@ -122,9 +125,14 @@ func RestoreFromFile(
 			currentDB = dbName
 		}
 
-		if isDoubleQuotedDDL(stmt) && !ansiQuotesEnabled {
-			_, _ = conn.ExecContext(ctx, "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'ANSI_QUOTES')")
-			ansiQuotesEnabled = true
+		if tableFilter.IsActive() {
+			if tblName, isTableStmt := extractTableNameFromStatement(stmt); isTableStmt {
+				if !tableFilter.Allows(currentDB, tblName) {
+					continue
+				}
+			} else if tableFilter.HasExplicitIncludes() && isNonTableSchemaObjectStatement(stmt) {
+				continue
+			}
 		}
 
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
@@ -146,6 +154,10 @@ func RestoreFromFile(
 
 	if parseErr := <-parseErrCh; parseErr != nil {
 		return nil, parseErr
+	}
+
+	if mvReader != nil && mvReader.VerifiedFooter() == nil {
+		return nil, fmt.Errorf("%w: .mvault stream ended without verified integrity footer", domain.ErrInvalidArchiveFormat)
 	}
 
 	restoredDBs := preflight.DetectedDatabases
@@ -172,14 +184,7 @@ func RestoreFromFile(
 	}, nil
 }
 
-func isDoubleQuotedDDL(stmt string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(stmt))
-	isDDL := strings.HasPrefix(upper, "CREATE ") ||
-		strings.HasPrefix(upper, "ALTER ") ||
-		strings.HasPrefix(upper, "DROP ")
-	return isDDL && strings.Contains(stmt, `"`)
-}
-
+// RewriteDatabaseDirective remaps CREATE DATABASE and USE statements when --target-db is specified.
 func RewriteDatabaseDirective(stmt, targetDB string) string {
 	trimmed := strings.TrimSpace(stmt)
 	upper := strings.ToUpper(trimmed)

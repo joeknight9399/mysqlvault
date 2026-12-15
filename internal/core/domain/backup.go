@@ -13,6 +13,10 @@ const (
 
 type ExportRequest struct {
 	Databases       []string     `json:"databases"`
+	IncludeTables   []string     `json:"include_tables,omitempty"`
+	ExcludeTables   []string     `json:"exclude_tables,omitempty"`
+	MaskRules       []MaskRule   `json:"mask_rules,omitempty"`
+	MaskSalt        string       `json:"-"`
 	Format          BackupFormat `json:"format"`
 	OutputDir       string       `json:"output_dir"`
 	FileName        string       `json:"file_name,omitempty"`
@@ -38,6 +42,7 @@ type ExportSummary struct {
 	Databases             []string        `json:"databases"`
 	TablesExported        int             `json:"tables_exported"`
 	RowsExported          int64           `json:"rows_exported"`
+	MaskedColumns         int             `json:"masked_columns,omitempty"`
 	FileSizeBytes         int64           `json:"file_size_bytes"`
 	UncompressedSizeBytes int64           `json:"uncompressed_size_bytes"`
 	UncompressedSHA256    string          `json:"uncompressed_sha256"`

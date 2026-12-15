@@ -1,5 +1,7 @@
 package domain
 
+import "time"
+
 type TableInfo struct {
 	Name          string `json:"name"`
 	Type          string `json:"type"`
@@ -25,7 +27,9 @@ type QueryRequest struct {
 	MaxRows  int    `json:"max_rows,omitempty"`
 }
 
-type QueryResult struct {
+type StatementResult struct {
+	Index        int      `json:"index"`
+	Statement    string   `json:"statement"`
 	Kind         string   `json:"kind"` // "rows" or "exec"
 	Columns      []string `json:"columns,omitempty"`
 	ColumnTypes  []string `json:"column_types,omitempty"`
@@ -35,5 +39,34 @@ type QueryResult struct {
 	RowsAffected int64    `json:"rows_affected"`
 	LastInsertID int64    `json:"last_insert_id,omitempty"`
 	DurationMs   int64    `json:"duration_ms"`
-	ExecutedSQL  string   `json:"executed_sql"`
+}
+
+type QueryResult struct {
+	Kind            string            `json:"kind"` // "rows" or "exec"
+	Columns         []string          `json:"columns,omitempty"`
+	ColumnTypes     []string          `json:"column_types,omitempty"`
+	Rows            [][]any           `json:"rows,omitempty"`
+	RowsReturned    int               `json:"rows_returned"`
+	Truncated       bool              `json:"truncated"`
+	RowsAffected    int64             `json:"rows_affected"`
+	LastInsertID    int64             `json:"last_insert_id,omitempty"`
+	DurationMs      int64             `json:"duration_ms"`
+	ExecutedSQL     string            `json:"executed_sql"`
+	ActiveDatabase  string            `json:"active_database,omitempty"`
+	TotalStatements int               `json:"total_statements"`
+	Statements      []StatementResult `json:"statements,omitempty"`
+}
+
+type QueryHistoryEntry struct {
+	ID             string    `json:"id"`
+	ConnectionName string    `json:"connection_name"`
+	Database       string    `json:"database,omitempty"`
+	SQL            string    `json:"sql"`
+	Title          string    `json:"title,omitempty"`
+	Saved          bool      `json:"saved"`
+	Status         string    `json:"status"` // "success" or "error"
+	RowsCount      int64     `json:"rows_count"`
+	DurationMs     int64     `json:"duration_ms"`
+	ErrorMessage   string    `json:"error_message,omitempty"`
+	ExecutedAt     time.Time `json:"executed_at"`
 }

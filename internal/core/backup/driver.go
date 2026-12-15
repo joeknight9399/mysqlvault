@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/mysqlvault/mysqlvault/internal/core/compat"
 	"github.com/mysqlvault/mysqlvault/internal/core/domain"
@@ -25,7 +24,7 @@ func NewNativeGoDriver() *NativeGoDriver {
 }
 
 func (d *NativeGoDriver) Name() string {
-	return "NativeGo v1.0"
+	return "native-go-streaming"
 }
 
 func (d *NativeGoDriver) CheckCompatibility(ctx context.Context, db *sql.DB) (*domain.CompatReport, error) {
@@ -40,23 +39,27 @@ func (d *NativeGoDriver) Export(
 	progress chan<- domain.ProgressEvent,
 ) (*domain.ExportSummary, error) {
 	if len(req.Databases) == 0 {
-		return nil, fmt.Errorf("at least one database must be specified")
+		return nil, fmt.Errorf("at least one database must be specified for export")
 	}
 
-	report, err := d.CheckCompatibility(ctx, db)
+	masker, err := domain.NewMasker(req.MaskRules, req.MaskSalt)
 	if err != nil {
 		return nil, err
 	}
 
-	// Pin a single MySQL session so REPEATABLE READ + CONSISTENT SNAPSHOT holds across all queries.
+	maxPacket := req.MaxPacketBytes
+	if maxPacket <= 0 {
+		maxPacket = DefaultMaxPacketBytes
+	}
+
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: acquire session connection: %v", domain.ErrConnectionFailed, err)
+		return nil, fmt.Errorf("acquire dedicated export connection: %w", err)
 	}
 	defer conn.Close()
 
 	if _, err := conn.ExecContext(ctx, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"); err != nil {
-		return nil, fmt.Errorf("set isolation level: %w", err)
+		return nil, fmt.Errorf("set repeatable read isolation: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'"); err != nil {
 		return nil, fmt.Errorf("set export session sql_mode: %w", err)
@@ -68,21 +71,43 @@ func (d *NativeGoDriver) Export(
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 	}()
 
-	warnings := append([]domain.CompatWarning{}, report.Warnings...)
-	totalTables, engineWarnings, err := preflightObjects(ctx, conn, req.Databases)
-	if err != nil {
+	filter := domain.NewTableFilter(req.IncludeTables, req.ExcludeTables)
+
+	// Count total tables across target databases for accurate progress percentage.
+	totalTables := 0
+	dbTables := make(map[string][]string, len(req.Databases))
+	for _, dbName := range req.Databases {
+		tables, err := listBaseTables(ctx, conn, dbName)
+		if err != nil {
+			return nil, err
+		}
+		var filtered []string
+		for _, t := range tables {
+			if filter.Allows(dbName, t) {
+				filtered = append(filtered, t)
+			}
+		}
+		dbTables[dbName] = filtered
+		totalTables += len(filtered)
+	}
+
+	headerLines := []string{
+		"-- MySQLVault Streaming SQL Dump",
+		"SET NAMES utf8mb4;",
+		"SET FOREIGN_KEY_CHECKS = 0;",
+		"SET UNIQUE_CHECKS = 0;",
+		"SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';",
+	}
+	if masker != nil {
+		headerLines = append(headerLines, fmt.Sprintf("-- PII Data Masking Enabled (%d rule(s))", len(req.MaskRules)))
+	}
+	if _, err := io.WriteString(out, strings.Join(headerLines, "\n")+"\n\n"); err != nil {
 		return nil, err
 	}
-	warnings = append(warnings, engineWarnings...)
 
 	summary := &domain.ExportSummary{
 		Format:    req.Format,
 		Databases: req.Databases,
-		Warnings:  warnings,
-	}
-
-	if err := writeSessionPreamble(out, report.RawVersion); err != nil {
-		return nil, err
 	}
 
 	tablesDone := 0
@@ -90,15 +115,16 @@ func (d *NativeGoDriver) Export(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		if err := exportSingleDatabase(ctx, conn, dbName, req.MaxPacketBytes, out, &tablesDone, totalTables, &summary.RowsExported, progress); err != nil {
+		if err := exportSingleDatabase(
+			ctx, conn, dbName, dbTables[dbName], filter, masker,
+			maxPacket, out, progress, summary, &tablesDone, totalTables,
+		); err != nil {
 			return nil, err
 		}
 	}
 
-	summary.TablesExported = tablesDone
-
-	if err := writeSessionFooter(out); err != nil {
+	footer := "\nSET UNIQUE_CHECKS = 1;\nSET FOREIGN_KEY_CHECKS = 1;\n-- MySQLVault Dump Completed\n"
+	if _, err := io.WriteString(out, footer); err != nil {
 		return nil, err
 	}
 
@@ -113,175 +139,128 @@ func (d *NativeGoDriver) Export(
 	return summary, nil
 }
 
-func preflightObjects(ctx context.Context, conn *sql.Conn, databases []string) (int, []domain.CompatWarning, error) {
-	totalTables := 0
-	var warnings []domain.CompatWarning
-
-	for _, dbName := range databases {
-		rows, err := conn.QueryContext(ctx, `
-			SELECT TABLE_NAME, COALESCE(ENGINE, '')
-			FROM INFORMATION_SCHEMA.TABLES
-			WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'`, dbName)
-		if err != nil {
-			return 0, nil, fmt.Errorf("preflight inspect %s: %w", dbName, err)
-		}
-
-		var nonInno []string
-		for rows.Next() {
-			var tbl, eng string
-			if err := rows.Scan(&tbl, &eng); err != nil {
-				_ = rows.Close()
-				return 0, nil, err
-			}
-			totalTables++
-			if eng != "" && !strings.EqualFold(eng, "InnoDB") {
-				nonInno = append(nonInno, fmt.Sprintf("%s (%s)", tbl, eng))
-			}
-		}
-		if err := rows.Close(); err != nil {
-			return 0, nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return 0, nil, err
-		}
-
-		if len(nonInno) > 0 {
-			warnings = append(warnings, domain.CompatWarning{
-				Code:    "NON_TRANSACTIONAL_ENGINE",
-				Message: fmt.Sprintf("Database %q has non-InnoDB tables (%s); snapshot isolation does not lock them.", dbName, strings.Join(nonInno, ", ")),
-			})
-		}
-	}
-
-	return totalTables, warnings, nil
-}
-
 func exportSingleDatabase(
 	ctx context.Context,
 	conn *sql.Conn,
 	dbName string,
+	tables []string,
+	filter domain.TableFilter,
+	masker *domain.Masker,
 	maxPacket int,
 	out io.Writer,
-	tablesDone *int,
-	tablesTotal int,
-	rowsExported *int64,
 	progress chan<- domain.ProgressEvent,
+	summary *domain.ExportSummary,
+	tablesDone *int,
+	totalTables int,
 ) error {
-	var charset, collation string
-	err := conn.QueryRowContext(ctx, `
-		SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
-		FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?`, dbName).Scan(&charset, &collation)
-	if err != nil {
-		return fmt.Errorf("inspect database %q charset: %w", dbName, err)
+	var createDBStmt string
+	var discarded string
+	if err := conn.QueryRowContext(ctx, "SHOW CREATE DATABASE "+QuoteIdent(dbName)).Scan(&discarded, &createDBStmt); err != nil {
+		return fmt.Errorf("show create database %q: %w", dbName, err)
+	}
+	createDBStmt = strings.Replace(createDBStmt, "CREATE DATABASE ", "CREATE DATABASE IF NOT EXISTS ", 1)
+
+	if _, err := fmt.Fprintf(out, "--\n-- Database: %s\n--\n%s;\nUSE %s;\n\n",
+		QuoteIdent(dbName), createDBStmt, QuoteIdent(dbName)); err != nil {
+		return err
 	}
 
 	if _, err := conn.ExecContext(ctx, "USE "+QuoteIdent(dbName)); err != nil {
-		return fmt.Errorf("use database %q: %w", dbName, err)
+		return fmt.Errorf("switch to database %q: %w", dbName, err)
 	}
 
-	_, err = fmt.Fprintf(out,
-		"\n--\n-- Database: %s\n--\n\nCREATE DATABASE IF NOT EXISTS %s DEFAULT CHARACTER SET %s COLLATE %s;\nUSE %s;\n\n",
-		QuoteIdent(dbName), QuoteIdent(dbName), charset, collation, QuoteIdent(dbName),
-	)
-	if err != nil {
-		return err
-	}
-
-	// 1. Base Tables (DDL + Streaming Rows)
-	baseTables, err := listTablesByType(ctx, conn, dbName, "BASE TABLE")
-	if err != nil {
-		return err
-	}
-	for _, tbl := range baseTables {
+	// 1. Export base tables (DDL + streaming DML rows with optional PII masking)
+	for _, tbl := range tables {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		emitProgress(progress, domain.ProgressEvent{
-			Phase:           "exporting_table",
+			Phase:           "tables",
 			CurrentDatabase: dbName,
 			CurrentObject:   tbl,
 			TablesDone:      *tablesDone,
-			TablesTotal:     tablesTotal,
-			RowsProcessed:   *rowsExported,
-			Percent:         calcPercent(*tablesDone, tablesTotal),
+			TablesTotal:     totalTables,
+			RowsProcessed:   summary.RowsExported,
+			Percent:         calcPercent(*tablesDone, totalTables),
 		})
 
-		rowsWritten, err := exportTable(ctx, conn, dbName, tbl, maxPacket, out)
+		rowsWritten, maskedCols, err := exportTable(ctx, conn, dbName, tbl, masker, maxPacket, out)
 		if err != nil {
 			return err
 		}
+		summary.TablesExported++
+		summary.RowsExported += rowsWritten
+		summary.MaskedColumns += maskedCols
 		*tablesDone++
-		*rowsExported += rowsWritten
 	}
 
-	// 2. Views (Two-Pass: Stand-in Tables first, then actual CREATE VIEW)
-	views, err := listTablesByType(ctx, conn, dbName, "VIEW")
+	// Skip views, routines, triggers, and events during partial table-only exports.
+	if filter.HasExplicitIncludes() {
+		return nil
+	}
+
+	// 2. Two-pass Views (placeholder tables first to break circular view dependencies, then actual views)
+	views, err := listViews(ctx, conn, dbName)
 	if err != nil {
 		return err
 	}
-	for _, view := range views {
-		if err := writeViewStandIn(ctx, conn, dbName, view, out); err != nil {
-			return err
-		}
-	}
-	for _, view := range views {
-		if err := writeViewDefinition(ctx, conn, view, out); err != nil {
+	if len(views) > 0 {
+		if err := exportViewsTwoPass(ctx, conn, views, out); err != nil {
 			return err
 		}
 	}
 
-	// 3. Stored Procedures & Functions
+	// 3. Routines (Procedures & Functions)
 	if err := exportRoutines(ctx, conn, dbName, out); err != nil {
 		return err
 	}
 
-	// 4. Triggers (Emitted after table data to avoid duplicate trigger execution during restore)
+	// 4. Triggers (exported AFTER table data so bulk INSERTs do not fire triggers prematurely)
 	if err := exportTriggers(ctx, conn, dbName, out); err != nil {
 		return err
 	}
 
 	// 5. Scheduled Events
-	return exportEvents(ctx, conn, dbName, out)
+	if err := exportEvents(ctx, conn, dbName, out); err != nil {
+		return err
+	}
+
+	return nil
 }
 
-func listTablesByType(ctx context.Context, conn *sql.Conn, dbName, tableType string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, `
-		SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-		WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = ?
-		ORDER BY TABLE_NAME ASC`, dbName, tableType)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	return names, rows.Err()
-}
-
-func exportTable(ctx context.Context, conn *sql.Conn, dbName, tableName string, maxPacket int, out io.Writer) (int64, error) {
+func exportTable(
+	ctx context.Context,
+	conn *sql.Conn,
+	dbName, tableName string,
+	masker *domain.Masker,
+	maxPacket int,
+	out io.Writer,
+) (int64, int, error) {
 	var discardedName, createDDL string
 	if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+QuoteIdent(tableName)).Scan(&discardedName, &createDDL); err != nil {
-		return 0, fmt.Errorf("show create table %q: %w", tableName, err)
+		return 0, 0, fmt.Errorf("show create table %q: %w", tableName, err)
 	}
 
 	if _, err := fmt.Fprintf(out, "-- Table structure for %s\nDROP TABLE IF EXISTS %s;\n%s;\n\n",
 		QuoteIdent(tableName), QuoteIdent(tableName), createDDL); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	insertCols, err := listInsertableColumns(ctx, conn, dbName, tableName)
 	if err != nil {
-		return 0, fmt.Errorf("inspect columns for %q: %w", tableName, err)
+		return 0, 0, fmt.Errorf("inspect columns for %q: %w", tableName, err)
 	}
 	if len(insertCols) == 0 {
-		return 0, nil
+		return 0, 0, nil
+	}
+
+	colMaskers := make([]*domain.CompiledMaskRule, len(insertCols))
+	maskedColCount := 0
+	for i, c := range insertCols {
+		if rule := masker.ForColumn(dbName, tableName, c); rule != nil {
+			colMaskers[i] = rule
+			maskedColCount++
+		}
 	}
 
 	quotedCols := make([]string, len(insertCols))
@@ -292,13 +271,13 @@ func exportTable(ctx context.Context, conn *sql.Conn, dbName, tableName string, 
 	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(quotedCols, ", "), QuoteIdent(tableName))
 	rows, err := conn.QueryContext(ctx, query)
 	if err != nil {
-		return 0, fmt.Errorf("select rows from %q: %w", tableName, err)
+		return 0, 0, fmt.Errorf("select rows from %q: %w", tableName, err)
 	}
 	defer rows.Close()
 
 	colTypes, err := rows.ColumnTypes()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	numCols := len(colTypes)
@@ -313,31 +292,31 @@ func exportTable(ctx context.Context, conn *sql.Conn, dbName, tableName string, 
 
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if err := rows.Scan(scanArgs...); err != nil {
-			return 0, fmt.Errorf("scan row in %q: %w", tableName, err)
+			return 0, 0, fmt.Errorf("scan row in %q: %w", tableName, err)
 		}
 		for i := range rawVals {
-			formatted[i] = FormatSQLValue(rawVals[i], colTypes[i].DatabaseTypeName())
+			formatted[i] = FormatMaskedSQLValue(rawVals[i], colTypes[i].DatabaseTypeName(), colMaskers[i])
 		}
 		if err := batcher.AddRow(formatted); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if err := batcher.Flush(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	if batcher.totalRows > 0 {
 		if _, err := io.WriteString(out, "\n"); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
-	return batcher.totalRows, nil
+	return batcher.totalRows, maskedColCount, nil
 }
 
 func listInsertableColumns(ctx context.Context, conn *sql.Conn, dbName, tableName string) ([]string, error) {
@@ -363,239 +342,204 @@ func listInsertableColumns(ctx context.Context, conn *sql.Conn, dbName, tableNam
 	return cols, rows.Err()
 }
 
-func writeViewStandIn(ctx context.Context, conn *sql.Conn, dbName, viewName string, out io.Writer) error {
+func listBaseTables(ctx context.Context, conn *sql.Conn, dbName string) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `
-		SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-		ORDER BY ORDINAL_POSITION ASC`, dbName, viewName)
+		SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+		WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+		ORDER BY TABLE_NAME ASC`, dbName)
 	if err != nil {
+		return nil, fmt.Errorf("list base tables in %q: %w", dbName, err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+func listViews(ctx context.Context, conn *sql.Conn, dbName string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, `
+		SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS
+		WHERE TABLE_SCHEMA = ?
+		ORDER BY TABLE_NAME ASC`, dbName)
+	if err != nil {
+		return nil, fmt.Errorf("list views in %q: %w", dbName, err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+func exportViewsTwoPass(ctx context.Context, conn *sql.Conn, views []string, out io.Writer) error {
+	// Pass 1: temporary stub tables so mutually dependent views succeed
+	for _, v := range views {
+		cols, err := listViewColumns(ctx, conn, v)
+		if err != nil {
+			return err
+		}
+		if len(cols) == 0 {
+			cols = []string{"_placeholder"}
+		}
+		colDefs := make([]string, len(cols))
+		for i, c := range cols {
+			colDefs[i] = QuoteIdent(c) + " TINYINT"
+		}
+		if _, err := fmt.Fprintf(out, "DROP TABLE IF EXISTS %s;\nDROP VIEW IF EXISTS %s;\nCREATE TABLE %s (%s);\n",
+			QuoteIdent(v), QuoteIdent(v), QuoteIdent(v), strings.Join(colDefs, ", ")); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(out, "\n"); err != nil {
 		return err
+	}
+
+	// Pass 2: drop stub table and create actual view
+	for _, v := range views {
+		var viewName, createDDL, charSet, collation string
+		if err := conn.QueryRowContext(ctx, "SHOW CREATE VIEW "+QuoteIdent(v)).Scan(&viewName, &createDDL, &charSet, &collation); err != nil {
+			return fmt.Errorf("show create view %q: %w", v, err)
+		}
+		if _, err := fmt.Fprintf(out, "DROP TABLE IF EXISTS %s;\n%s;\n\n", QuoteIdent(v), createDDL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listViewColumns(ctx context.Context, conn *sql.Conn, viewName string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, "SHOW COLUMNS FROM "+QuoteIdent(viewName))
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
 	var cols []string
-	idx := 0
 	for rows.Next() {
-		var col string
-		if err := rows.Scan(&col); err != nil {
-			return err
+		var field, typ, nullStr, key string
+		var def, extra sql.NullString
+		if err := rows.Scan(&field, &typ, &nullStr, &key, &def, &extra); err != nil {
+			return nil, err
 		}
-		colDef := QuoteIdent(col) + " TINYINT NOT NULL"
-		if idx == 0 {
-			colDef += " PRIMARY KEY"
-		}
-		cols = append(cols, colDef)
-		idx++
+		cols = append(cols, field)
 	}
-	if err := rows.Err(); err != nil || len(cols) == 0 {
-		return err
-	}
-
-	_, err = fmt.Fprintf(out, "-- Temporary view placeholder for %s\nDROP VIEW IF EXISTS %s;\nDROP TABLE IF EXISTS %s;\nCREATE TABLE %s (\n  %s\n);\n\n",
-		QuoteIdent(viewName), QuoteIdent(viewName), QuoteIdent(viewName), QuoteIdent(viewName), strings.Join(cols, ",\n  "))
-	return err
-}
-
-func writeViewDefinition(ctx context.Context, conn *sql.Conn, viewName string, out io.Writer) error {
-	ddl, err := fetchNamedCreateColumn(ctx, conn, "SHOW CREATE VIEW "+QuoteIdent(viewName), "Create View")
-	if err != nil {
-		return fmt.Errorf("show create view %q: %w", viewName, err)
-	}
-	if ddl == "" {
-		return nil
-	}
-	_, err = fmt.Fprintf(out, "-- Final view structure for %s\nDROP TABLE IF EXISTS %s;\n%s;\n\n",
-		QuoteIdent(viewName), QuoteIdent(viewName), ddl)
-	return err
+	return cols, rows.Err()
 }
 
 func exportRoutines(ctx context.Context, conn *sql.Conn, dbName string, out io.Writer) error {
 	rows, err := conn.QueryContext(ctx, `
 		SELECT ROUTINE_NAME, ROUTINE_TYPE FROM INFORMATION_SCHEMA.ROUTINES
-		WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME ASC`, dbName)
+		WHERE ROUTINE_SCHEMA = ?
+		ORDER BY ROUTINE_TYPE, ROUTINE_NAME`, dbName)
 	if err != nil {
-		return err
+		return fmt.Errorf("list routines in %q: %w", dbName, err)
 	}
-	type routineItem struct{ name, rtype string }
-	var items []routineItem
+	type routineMeta struct{ name, kind string }
+	var routines []routineMeta
 	for rows.Next() {
-		var it routineItem
-		if err := rows.Scan(&it.name, &it.rtype); err != nil {
+		var r routineMeta
+		if err := rows.Scan(&r.name, &r.kind); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		items = append(items, it)
+		routines = append(routines, r)
 	}
 	_ = rows.Close()
 
-	if len(items) == 0 {
-		return nil
-	}
-
-	if _, err := io.WriteString(out, "DELIMITER ;;\n"); err != nil {
-		return err
-	}
-	for _, it := range items {
-		colKey := "Create Procedure"
-		if strings.EqualFold(it.rtype, "FUNCTION") {
-			colKey = "Create Function"
+	for _, r := range routines {
+		var name, sqlMode, createDDL, cs, coll, dbColl string
+		query := fmt.Sprintf("SHOW CREATE %s %s", r.kind, QuoteIdent(r.name))
+		if err := conn.QueryRowContext(ctx, query).Scan(&name, &sqlMode, &createDDL, &cs, &coll, &dbColl); err != nil {
+			return fmt.Errorf("show create %s %q: %w", r.kind, r.name, err)
 		}
-		ddl, err := fetchNamedCreateColumn(ctx, conn, fmt.Sprintf("SHOW CREATE %s %s", it.rtype, QuoteIdent(it.name)), colKey)
-		if err != nil {
+		if _, err := fmt.Fprintf(out, "DROP %s IF EXISTS %s;\nDELIMITER ;;\n%s ;;\nDELIMITER ;\n\n",
+			r.kind, QuoteIdent(r.name), createDDL); err != nil {
 			return err
 		}
-		if ddl != "" {
-			if _, err := fmt.Fprintf(out, "DROP %s IF EXISTS %s;;\n%s;;\n\n", it.rtype, QuoteIdent(it.name), ddl); err != nil {
-				return err
-			}
-		}
 	}
-	_, err = io.WriteString(out, "DELIMITER ;\n\n")
-	return err
+	return nil
 }
 
 func exportTriggers(ctx context.Context, conn *sql.Conn, dbName string, out io.Writer) error {
 	rows, err := conn.QueryContext(ctx, `
 		SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS
-		WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME ASC`, dbName)
+		WHERE TRIGGER_SCHEMA = ?
+		ORDER BY TRIGGER_NAME`, dbName)
 	if err != nil {
-		return err
+		return fmt.Errorf("list triggers in %q: %w", dbName, err)
 	}
-	var names []string
+	var triggers []string
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		names = append(names, n)
+		triggers = append(triggers, name)
 	}
 	_ = rows.Close()
 
-	if len(names) == 0 {
-		return nil
-	}
-
-	if _, err := io.WriteString(out, "DELIMITER ;;\n"); err != nil {
-		return err
-	}
-	for _, name := range names {
-		ddl, err := fetchNamedCreateColumn(ctx, conn, "SHOW CREATE TRIGGER "+QuoteIdent(name), "SQL Original Statement")
-		if err != nil {
+	for _, trig := range triggers {
+		var name, sqlMode, createDDL, cs, coll, dbColl string
+		var created sql.NullString
+		if err := conn.QueryRowContext(ctx, "SHOW CREATE TRIGGER "+QuoteIdent(trig)).Scan(
+			&name, &sqlMode, &createDDL, &cs, &coll, &dbColl, &created,
+		); err != nil {
+			return fmt.Errorf("show create trigger %q: %w", trig, err)
+		}
+		if _, err := fmt.Fprintf(out, "DROP TRIGGER IF EXISTS %s;\nDELIMITER ;;\n%s ;;\nDELIMITER ;\n\n",
+			QuoteIdent(trig), createDDL); err != nil {
 			return err
 		}
-		if ddl != "" {
-			if _, err := fmt.Fprintf(out, "DROP TRIGGER IF EXISTS %s;;\n%s;;\n\n", QuoteIdent(name), ddl); err != nil {
-				return err
-			}
-		}
 	}
-	_, err = io.WriteString(out, "DELIMITER ;\n\n")
-	return err
+	return nil
 }
 
 func exportEvents(ctx context.Context, conn *sql.Conn, dbName string, out io.Writer) error {
 	rows, err := conn.QueryContext(ctx, `
 		SELECT EVENT_NAME FROM INFORMATION_SCHEMA.EVENTS
-		WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME ASC`, dbName)
+		WHERE EVENT_SCHEMA = ?
+		ORDER BY EVENT_NAME`, dbName)
 	if err != nil {
-		return err
+		return fmt.Errorf("list events in %q: %w", dbName, err)
 	}
-	var names []string
+	var events []string
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		names = append(names, n)
+		events = append(events, name)
 	}
 	_ = rows.Close()
 
-	if len(names) == 0 {
-		return nil
-	}
-
-	if _, err := io.WriteString(out, "DELIMITER ;;\n"); err != nil {
-		return err
-	}
-	for _, name := range names {
-		ddl, err := fetchNamedCreateColumn(ctx, conn, "SHOW CREATE EVENT "+QuoteIdent(name), "Create Event")
-		if err != nil {
+	for _, ev := range events {
+		var name, sqlMode, tz, createDDL, cs, coll, dbColl string
+		if err := conn.QueryRowContext(ctx, "SHOW CREATE EVENT "+QuoteIdent(ev)).Scan(
+			&name, &sqlMode, &tz, &createDDL, &cs, &coll, &dbColl,
+		); err != nil {
+			return fmt.Errorf("show create event %q: %w", ev, err)
+		}
+		if _, err := fmt.Fprintf(out, "DROP EVENT IF EXISTS %s;\nDELIMITER ;;\n%s ;;\nDELIMITER ;\n\n",
+			QuoteIdent(ev), createDDL); err != nil {
 			return err
 		}
-		if ddl != "" {
-			if _, err := fmt.Fprintf(out, "DROP EVENT IF EXISTS %s;;\n%s;;\n\n", QuoteIdent(name), ddl); err != nil {
-				return err
-			}
-		}
 	}
-	_, err = io.WriteString(out, "DELIMITER ;\n\n")
-	return err
-}
-
-func fetchNamedCreateColumn(ctx context.Context, conn *sql.Conn, query, targetCol string) (string, error) {
-	rows, err := conn.QueryContext(ctx, query)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return "", err
-	}
-	targetIdx := -1
-	for i, c := range cols {
-		if strings.EqualFold(c, targetCol) {
-			targetIdx = i
-			break
-		}
-	}
-	if targetIdx == -1 || !rows.Next() {
-		return "", rows.Err()
-	}
-
-	vals := make([]sql.RawBytes, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	if err := rows.Scan(ptrs...); err != nil {
-		return "", err
-	}
-	if vals[targetIdx] == nil {
-		return "", nil
-	}
-	return string(vals[targetIdx]), nil
-}
-
-func writeSessionPreamble(out io.Writer, serverVersion string) error {
-	_, err := fmt.Fprintf(out, `-- MySQLVault SQL Dump (Engine: NativeGo v1.0)
--- Server version: %s
--- Generated UTC: %s
-
-/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
-/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
-/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
-/*!50503 SET NAMES utf8mb4 */;
-/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
-/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
-/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
-`, serverVersion, time.Now().UTC().Format(time.RFC3339))
-	return err
-}
-
-func writeSessionFooter(out io.Writer) error {
-	_, err := io.WriteString(out, `
-/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
-/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
-/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
-/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
-/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
-/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
-`)
-	return err
+	return nil
 }
 
 func emitProgress(ch chan<- domain.ProgressEvent, ev domain.ProgressEvent) {
@@ -612,5 +556,9 @@ func calcPercent(done, total int) float64 {
 	if total <= 0 {
 		return 0
 	}
-	return (float64(done) / float64(total)) * 100
+	pct := (float64(done) / float64(total)) * 100
+	if pct > 99 {
+		return 99
+	}
+	return pct
 }

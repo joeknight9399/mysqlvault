@@ -12,6 +12,7 @@ import (
 func newRestoreCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 	var (
 		filePath, connName, targetDB, expectedSHA, passphrase string
+		includeTables, excludeTables                          []string
 		force                                                 bool
 	)
 
@@ -22,6 +23,8 @@ func newRestoreCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 			req := domain.RestoreRequest{
 				FilePath:       filePath,
 				TargetDB:       targetDB,
+				IncludeTables:  includeTables,
+				ExcludeTables:  excludeTables,
 				ForceOverwrite: force,
 				ExpectedSHA256: expectedSHA,
 			}
@@ -61,6 +64,8 @@ func newRestoreCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 	cmd.Flags().StringVar(&filePath, "file", "", "Path to backup file (.mvault, .sql.gz, .sql) (required)")
 	cmd.Flags().StringVar(&connName, "conn", "", "Target saved connection name (required)")
 	cmd.Flags().StringVar(&targetDB, "target-db", "", "Optional target database name remap (single-DB backups only)")
+	cmd.Flags().StringSliceVar(&includeTables, "tables", nil, "Only restore specific table(s) from the archive (repeatable or comma-separated)")
+	cmd.Flags().StringSliceVar(&excludeTables, "exclude-tables", nil, "Skip specific table(s) during restore (repeatable or comma-separated)")
 	cmd.Flags().BoolVar(&force, "force", false, "Allow overwriting existing target database(s)")
 	cmd.Flags().StringVar(&expectedSHA, "sha256", "", "Expected SHA-256 checksum to verify before restore")
 	cmd.Flags().StringVar(&passphrase, "passphrase", "", "Decryption passphrase for encrypted .mvault archives")

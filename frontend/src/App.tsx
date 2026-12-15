@@ -18,6 +18,7 @@ import {
   Server,
   ShieldCheck,
   Table2,
+  TableProperties,
   Terminal,
   Trash2,
   X,
@@ -25,22 +26,27 @@ import {
 import { vaultAPI } from './api/vault';
 import { ArchiveInspectorPane } from './components/ArchiveInspectorPane';
 import { BrandMark } from './components/BrandMark';
+import { MaskingRulesEditor } from './components/MaskingRulesEditor';
 import { SchedulesView } from './components/SchedulesView';
 import { SqlConsoleView } from './components/SqlConsoleView';
+import { TableBrowserView } from './components/TableBrowserView';
+import { TableSelectorBox } from './components/TableSelectorBox';
 import type {
   BackupFormat,
   BackupRecord,
+  ColumnInfo,
   CompatReport,
   Connection,
   DatabaseInfo,
   JobProgressPayload,
+  MaskRule,
   RestorePreflightReport,
   TLSMode,
   TableInfo,
   VerifyReport,
 } from './types';
 
-type WorkbenchView = 'vault' | 'sql' | 'schedules' | 'servers';
+type WorkbenchView = 'vault' | 'browser' | 'sql' | 'schedules' | 'servers';
 type ActiveDrawer = 'backup' | 'restore' | 'verify' | 'add-server' | null;
 
 function formatBytes(bytes: number): string {
@@ -69,12 +75,21 @@ export default function App() {
   const [expandedDBs, setExpandedDBs] = useState<Record<string, boolean>>({});
   const [dbCache, setDbCache] = useState<Record<string, DatabaseInfo[]>>({});
   const [tableCache, setTableCache] = useState<Record<string, Record<string, TableInfo[]>>>({});
+  const [columnCache, setColumnCache] = useState<
+    Record<string, Record<string, Record<string, ColumnInfo[]>>>
+  >({});
   const [loadingDBs, setLoadingDBs] = useState<Record<string, boolean>>({});
   const [loadingTables, setLoadingTables] = useState<Record<string, boolean>>({});
   const [history, setHistory] = useState<BackupRecord[]>([]);
   const [defaultDir, setDefaultDir] = useState<string>('');
 
-  // SQL Console external launch trigger
+  // Table Browser & SQL Console external launch triggers
+  const [browserTrigger, setBrowserTrigger] = useState<{
+    seq: number;
+    database: string;
+    tableName: string;
+  } | null>(null);
+
   const [sqlTrigger, setSqlTrigger] = useState<{
     seq: number;
     database: string;
@@ -93,6 +108,9 @@ export default function App() {
 
   // Backup Drawer state
   const [bkDBs, setBkDBs] = useState<string[]>([]);
+  const [bkTables, setBkTables] = useState<string[]>([]);
+  const [bkMaskRules, setBkMaskRules] = useState<MaskRule[]>([]);
+  const [bkDetectingPII, setBkDetectingPII] = useState(false);
   const [bkFormat, setBkFormat] = useState<BackupFormat>('mvault');
   const [bkDir, setBkDir] = useState('');
   const [bkName, setBkName] = useState('');
@@ -102,6 +120,7 @@ export default function App() {
   // Restore Drawer state
   const [rsFile, setRsFile] = useState('');
   const [rsTargetDB, setRsTargetDB] = useState('');
+  const [rsTables, setRsTables] = useState<string[]>([]);
   const [rsForce, setRsForce] = useState(false);
   const [rsPass, setRsPass] = useState('');
   const [rsPreflight, setRsPreflight] = useState<RestorePreflightReport | null>(null);
@@ -166,6 +185,33 @@ export default function App() {
     }
   };
 
+  const ensureColumnsLoaded = async (
+    connName: string,
+    dbName: string,
+    tableName: string
+  ): Promise<ColumnInfo[]> => {
+    if (!connName || !dbName || !tableName || tableName === '*') return [];
+    const cached = columnCache[connName]?.[dbName]?.[tableName];
+    if (cached) return cached;
+    try {
+      const cols = await vaultAPI.describeTable(connName, dbName, tableName);
+      const safe = cols || [];
+      setColumnCache((prev) => ({
+        ...prev,
+        [connName]: {
+          ...(prev[connName] || {}),
+          [dbName]: {
+            ...(prev[connName]?.[dbName] || {}),
+            [tableName]: safe,
+          },
+        },
+      }));
+      return safe;
+    } catch {
+      return [];
+    }
+  };
+
   const refreshAll = async () => {
     try {
       const [conns, hist, defDir] = await Promise.all([
@@ -213,7 +259,17 @@ export default function App() {
     };
   }, []);
 
-  // OS-aware keyboard shortcuts: Ctrl+1..4 (Linux/Windows) or Cmd+1..4 (macOS)
+  // Ensure tables are loaded when Backup Drawer has a single target schema selected
+  useEffect(() => {
+    if (drawer === 'backup' && bkDBs.length === 1 && activeConn) {
+      const targetDB = bkDBs[0];
+      if (!tableCache[activeConn]?.[targetDB] && !loadingTables[`${activeConn}:${targetDB}`]) {
+        loadTablesForDB(activeConn, targetDB);
+      }
+    }
+  }, [drawer, bkDBs, activeConn]);
+
+  // OS-aware keyboard shortcuts: Ctrl+1..5 (Linux/Windows) or Cmd+1..5 (macOS)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const modifier = isMac ? e.metaKey : e.ctrlKey;
@@ -223,11 +279,14 @@ export default function App() {
         setView('vault');
       } else if (e.key === '2') {
         e.preventDefault();
-        setView('sql');
+        setView('browser');
       } else if (e.key === '3') {
         e.preventDefault();
-        setView('schedules');
+        setView('sql');
       } else if (e.key === '4') {
+        e.preventDefault();
+        setView('schedules');
+      } else if (e.key === '5') {
         e.preventDefault();
         setView('servers');
       }
@@ -257,23 +316,107 @@ export default function App() {
 
   const openBackupDrawer = (preselectedDB?: string) => {
     setBkDBs(preselectedDB ? [preselectedDB] : []);
+    setBkTables([]);
+    setBkMaskRules([]);
     setBkName('');
     setBkPass('');
     setDrawer('backup');
   };
 
+  const handleAutoDetectPII = async () => {
+    if (!activeConn || bkDBs.length !== 1) return;
+    const dbName = bkDBs[0];
+    const allTbls = (tableCache[activeConn]?.[dbName] || []).map((t) => t.name);
+    const targetTbls =
+      bkTables.length > 0 && !bkTables.includes('__none__') ? bkTables : allTbls;
+
+    setBkDetectingPII(true);
+    try {
+      const detected: MaskRule[] = [];
+      for (const tbl of targetTbls) {
+        const cols = await ensureColumnsLoaded(activeConn, dbName, tbl);
+        for (const col of cols) {
+          const c = col.name.toLowerCase();
+          if (c.includes('email')) {
+            detected.push({ table: tbl, column: col.name, strategy: 'email' });
+          } else if (c.includes('phone') || c.includes('mobile') || c.includes('tel')) {
+            detected.push({ table: tbl, column: col.name, strategy: 'phone' });
+          } else if (
+            c.includes('password') ||
+            c.includes('passwd') ||
+            c.includes('secret') ||
+            c.includes('token') ||
+            c.includes('api_key')
+          ) {
+            detected.push({ table: tbl, column: col.name, strategy: 'null' });
+          } else if (
+            c.includes('ssn') ||
+            c.includes('national_id') ||
+            c.includes('passport') ||
+            c.includes('credit_card') ||
+            c.includes('card_number') ||
+            c.includes('iban')
+          ) {
+            detected.push({
+              table: tbl,
+              column: col.name,
+              strategy: 'partial',
+              keep_prefix: 0,
+              keep_suffix: 4,
+            });
+          } else if (
+            c === 'first_name' ||
+            c === 'last_name' ||
+            c === 'full_name' ||
+            c === 'name' ||
+            c.includes('address') ||
+            c.includes('street')
+          ) {
+            detected.push({ table: tbl, column: col.name, strategy: 'fake' });
+          } else if (c.includes('ip_addr') || c === 'ip') {
+            detected.push({
+              table: tbl,
+              column: col.name,
+              strategy: 'redact',
+              replacement: '0.0.0.0',
+            });
+          }
+        }
+      }
+      setBkMaskRules(detected);
+      if (detected.length === 0) {
+        notify('ok', `No common PII column names detected in ${dbName}.`);
+      }
+    } finally {
+      setBkDetectingPII(false);
+    }
+  };
+
+  const runRestorePreflight = async (filePath: string) => {
+    if (!filePath.trim() || !activeConn) return;
+    try {
+      const pre = await vaultAPI.preflightRestore(activeConn, {
+        file_path: filePath.trim(),
+        force_overwrite: false,
+      });
+      setRsPreflight(pre);
+      setRsTables([]);
+    } catch {
+      setRsPreflight(null);
+      setRsTables([]);
+    }
+  };
+
   const openRestoreDrawer = (filePath?: string) => {
     setRsFile(filePath || '');
     setRsTargetDB('');
+    setRsTables([]);
     setRsForce(false);
     setRsPass('');
     setRsPreflight(null);
     setDrawer('restore');
     if (filePath && activeConn) {
-      vaultAPI
-        .preflightRestore(activeConn, { file_path: filePath, force_overwrite: false })
-        .then(setRsPreflight)
-        .catch(() => {});
+      runRestorePreflight(filePath);
     }
   };
 
@@ -312,6 +455,17 @@ export default function App() {
   }, [history, searchQuery]);
 
   const activeServerObj = connections.find((c) => c.name === activeConn);
+
+  const noBackupTablesSelected =
+    bkDBs.length === 1 && bkTables.length === 1 && bkTables[0] === '__none__';
+  const noRestoreTablesSelected =
+    rsTables.length === 1 && rsTables[0] === '__none__';
+
+  const singleBackupDB = bkDBs.length === 1 ? bkDBs[0] : '';
+  const singleBackupDBTables = useMemo(
+    () => (singleBackupDB ? (tableCache[activeConn]?.[singleBackupDB] || []).map((t) => t.name) : []),
+    [singleBackupDB, tableCache, activeConn]
+  );
 
   const renderIntegrityBadge = (rec: BackupRecord) => {
     if (rec.status === 'failed') {
@@ -398,6 +552,7 @@ export default function App() {
             {(
               [
                 { id: 'vault', label: 'Vault & Backups', icon: HardDrive },
+                { id: 'browser', label: 'Data Browser', icon: TableProperties },
                 { id: 'sql', label: 'SQL Console', icon: Terminal },
                 { id: 'schedules', label: 'Schedules', icon: Clock },
                 { id: 'servers', label: 'Servers', icon: Server },
@@ -591,29 +746,46 @@ export default function App() {
                                       </div>
                                     ) : (
                                       tables.map((tbl) => (
-                                        <button
+                                        <div
                                           key={tbl.name}
-                                          onClick={() => {
-                                            setActiveConn(conn.name);
-                                            setView('sql');
-                                            setSqlTrigger({
-                                              seq: Date.now(),
-                                              database: db.name,
-                                              tableName: tbl.name,
-                                              sql: `SELECT * FROM \`${tbl.name}\` LIMIT 100;\n`,
-                                              autoRun: true,
-                                            });
-                                          }}
-                                          title={`Query ${tbl.name} (~${tbl.row_estimate} rows)`}
-                                          className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-left text-[11px] text-[#8B95A7] hover:bg-[#172030] hover:text-sky-200"
+                                          className="group/tbl flex items-center justify-between rounded px-1.5 py-0.5 text-[11px] text-[#8B95A7] hover:bg-[#172030] hover:text-emerald-200"
                                         >
-                                          <span className="flex min-w-0 items-center gap-1.5">
+                                          <button
+                                            onClick={() => {
+                                              setActiveConn(conn.name);
+                                              setView('browser');
+                                              setBrowserTrigger({
+                                                seq: Date.now(),
+                                                database: db.name,
+                                                tableName: tbl.name,
+                                              });
+                                            }}
+                                            title={`Browse ${tbl.name} (~${tbl.row_estimate} rows)`}
+                                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                          >
                                             <Table2 className="h-2.5 w-2.5 shrink-0 text-[#5C6678]" />
                                             <span className="truncate font-mono text-[10.5px]">
                                               {tbl.name}
                                             </span>
-                                          </span>
-                                        </button>
+                                          </button>
+                                          <button
+                                            onClick={() => {
+                                              setActiveConn(conn.name);
+                                              setView('sql');
+                                              setSqlTrigger({
+                                                seq: Date.now(),
+                                                database: db.name,
+                                                tableName: tbl.name,
+                                                sql: `SELECT * FROM \`${tbl.name}\` LIMIT 100;\n`,
+                                                autoRun: true,
+                                              });
+                                            }}
+                                            title={`Query ${tbl.name} in SQL Console`}
+                                            className="rounded px-1 text-[9.5px] text-sky-400 opacity-0 hover:bg-sky-500/15 group-hover/tbl:opacity-100"
+                                          >
+                                            SQL
+                                          </button>
+                                        </div>
                                       ))
                                     )}
                                   </div>
@@ -790,6 +962,27 @@ export default function App() {
             </>
           )}
 
+          {view === 'browser' && (
+            <TableBrowserView
+              activeConn={activeConn}
+              databases={dbCache[activeConn] || []}
+              tablesByDB={tableCache[activeConn] || {}}
+              onEnsureTablesLoaded={loadTablesForDB}
+              externalTableTrigger={browserTrigger}
+              onOpenInSqlConsole={(dbName, tblName) => {
+                setView('sql');
+                setSqlTrigger({
+                  seq: Date.now(),
+                  database: dbName,
+                  tableName: tblName,
+                  sql: `SELECT * FROM \`${tblName}\` LIMIT 100;\n`,
+                  autoRun: true,
+                });
+              }}
+              onNotify={notify}
+            />
+          )}
+
           {view === 'sql' && (
             <SqlConsoleView
               activeConn={activeConn}
@@ -921,9 +1114,10 @@ export default function App() {
 
         <div className="flex items-center gap-3 font-mono text-[10.5px]">
           <span>{modKey}1 Vault</span>
-          <span>{modKey}2 SQL</span>
-          <span>{modKey}3 Schedules</span>
-          <span>{modKey}4 Servers</span>
+          <span>{modKey}2 Browser</span>
+          <span>{modKey}3 SQL</span>
+          <span>{modKey}4 Schedules</span>
+          <span>{modKey}5 Servers</span>
         </div>
       </footer>
 
@@ -935,17 +1129,29 @@ export default function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="wb-panel flex h-full w-[440px] flex-col border-l shadow-2xl"
+            className="wb-panel flex h-full w-[450px] flex-col border-l shadow-2xl"
           >
             {/* BACKUP DRAWER */}
             {drawer === 'backup' && (
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!activeConn || bkDBs.length === 0) return;
+                  if (!activeConn || bkDBs.length === 0 || noBackupTablesSelected) return;
                   try {
+                    const filteredTables =
+                      bkDBs.length === 1 ? bkTables.filter((t) => t !== '__none__') : [];
+                    const validMaskRules = bkMaskRules
+                      .filter((r) => r.column.trim() !== '')
+                      .map((r) => ({
+                        ...r,
+                        table: r.table.trim() || '*',
+                        column: r.column.trim(),
+                      }));
+
                     const id = await vaultAPI.startBackup(activeConn, {
                       databases: bkDBs,
+                      include_tables: filteredTables.length > 0 ? filteredTables : undefined,
+                      mask_rules: validMaskRules.length > 0 ? validMaskRules : undefined,
                       format: bkFormat,
                       output_dir: bkDir || defaultDir,
                       file_name: bkName.trim() || undefined,
@@ -992,13 +1198,14 @@ export default function App() {
                             <input
                               type="checkbox"
                               checked={bkDBs.includes(db.name)}
-                              onChange={(e) =>
-                                setBkDBs(
-                                  e.target.checked
-                                    ? [...bkDBs, db.name]
-                                    : bkDBs.filter((x) => x !== db.name)
-                                )
-                              }
+                              onChange={(e) => {
+                                const nextDBs = e.target.checked
+                                  ? [...bkDBs, db.name]
+                                  : bkDBs.filter((x) => x !== db.name);
+                                setBkDBs(nextDBs);
+                                setBkTables([]);
+                                setBkMaskRules([]);
+                              }}
                             />
                             <span className="font-mono text-[11.5px]">{db.name}</span>
                           </span>
@@ -1009,6 +1216,39 @@ export default function App() {
                       ))}
                     </div>
                   </div>
+
+                  {bkDBs.length === 1 &&
+                    (loadingTables[`${activeConn}:${bkDBs[0]}`] &&
+                    !tableCache[activeConn]?.[bkDBs[0]] ? (
+                      <div className="rounded border border-[#222937] bg-[#0B0E14] px-2.5 py-2 text-[11px] text-[#5C6678]">
+                        Loading tables in {bkDBs[0]}...
+                      </div>
+                    ) : (
+                      <TableSelectorBox
+                        label="Tables to Back Up"
+                        availableTables={singleBackupDBTables}
+                        selectedTables={bkTables}
+                        onChange={setBkTables}
+                      />
+                    ))}
+
+                  {bkDBs.length > 0 && (
+                    <MaskingRulesEditor
+                      rules={bkMaskRules}
+                      onChange={setBkMaskRules}
+                      availableTables={singleBackupDBTables}
+                      columnsByTable={
+                        singleBackupDB ? columnCache[activeConn]?.[singleBackupDB] || {} : {}
+                      }
+                      onEnsureColumnsLoaded={(tbl) => {
+                        if (singleBackupDB) {
+                          ensureColumnsLoaded(activeConn, singleBackupDB, tbl);
+                        }
+                      }}
+                      onAutoDetectPII={handleAutoDetectPII}
+                      autoDetecting={bkDetectingPII}
+                    />
+                  )}
 
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
@@ -1087,7 +1327,7 @@ export default function App() {
 
                 <div className="border-t border-[#1E2430] p-3.5 select-none">
                   <button
-                    disabled={bkDBs.length === 0}
+                    disabled={bkDBs.length === 0 || noBackupTablesSelected}
                     type="submit"
                     className="flex w-full items-center justify-center gap-1.5 rounded bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[#06130D] hover:bg-emerald-400 disabled:opacity-40"
                   >
@@ -1102,11 +1342,13 @@ export default function App() {
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!activeConn || !rsFile) return;
+                  if (!activeConn || !rsFile || noRestoreTablesSelected) return;
                   try {
+                    const filteredTables = rsTables.filter((t) => t !== '__none__');
                     const id = await vaultAPI.startRestore(activeConn, {
                       file_path: rsFile,
                       target_db: rsTargetDB.trim() || undefined,
+                      include_tables: filteredTables.length > 0 ? filteredTables : undefined,
                       force_overwrite: rsForce,
                       Passphrase: rsPass || undefined,
                     });
@@ -1135,6 +1377,11 @@ export default function App() {
                         required
                         value={rsFile}
                         onChange={(e) => setRsFile(e.target.value)}
+                        onBlur={() => {
+                          if (rsFile.trim() && rsPreflight?.file_path !== rsFile.trim()) {
+                            runRestorePreflight(rsFile);
+                          }
+                        }}
                         className="wb-input w-full rounded px-2.5 py-1.5 font-mono text-[11px]"
                       />
                       <button
@@ -1143,13 +1390,7 @@ export default function App() {
                           const f = await vaultAPI.selectBackupFile();
                           if (f) {
                             setRsFile(f);
-                            if (activeConn) {
-                              const pre = await vaultAPI.preflightRestore(activeConn, {
-                                file_path: f,
-                                force_overwrite: false,
-                              });
-                              setRsPreflight(pre);
-                            }
+                            await runRestorePreflight(f);
                           }
                         }}
                         className="rounded border border-[#222937] bg-[#161B24] px-2.5 hover:bg-[#1E2430]"
@@ -1173,6 +1414,15 @@ export default function App() {
                         </p>
                       )}
                     </div>
+                  )}
+
+                  {rsPreflight?.detected_tables && rsPreflight.detected_tables.length > 0 && (
+                    <TableSelectorBox
+                      label="Tables to Restore"
+                      availableTables={rsPreflight.detected_tables}
+                      selectedTables={rsTables}
+                      onChange={setRsTables}
+                    />
                   )}
 
                   <div>
@@ -1211,7 +1461,7 @@ export default function App() {
 
                 <div className="border-t border-[#1E2430] p-3.5 select-none">
                   <button
-                    disabled={!rsFile}
+                    disabled={!rsFile || noRestoreTablesSelected}
                     type="submit"
                     className="w-full rounded bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[#06130D] hover:bg-emerald-400 disabled:opacity-40"
                   >

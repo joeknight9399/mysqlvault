@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/mysqlvault/mysqlvault/internal/core/backup"
@@ -23,6 +24,7 @@ type VaultService struct {
 	conns           *sqlite.ConnectionRepository
 	history         *sqlite.BackupHistoryRepository
 	schedules       *sqlite.ScheduleRepository
+	queryHistory    *sqlite.QueryHistoryRepository
 	secrets         keyring.SecretStore
 	scheduleSecrets keyring.SchedulePassphraseStore
 	driver          backup.BackupDriver
@@ -30,6 +32,9 @@ type VaultService struct {
 
 	locksMu   sync.Mutex
 	connLocks map[string]*sync.Mutex
+
+	poolsMu sync.Mutex
+	pools   map[string]*sql.DB
 }
 
 func NewVaultService(stateDB *sql.DB, secrets keyring.SecretStore, logger *slog.Logger) *VaultService {
@@ -41,16 +46,82 @@ func NewVaultService(stateDB *sql.DB, secrets keyring.SecretStore, logger *slog.
 		conns:           sqlite.NewConnectionRepository(stateDB),
 		history:         sqlite.NewBackupHistoryRepository(stateDB),
 		schedules:       sqlite.NewScheduleRepository(stateDB),
+		queryHistory:    sqlite.NewQueryHistoryRepository(stateDB),
 		secrets:         secrets,
 		scheduleSecrets: keyring.NewOSKeyringScheduleStore(),
 		driver:          backup.NewNativeGoDriver(),
 		logger:          logger,
 		connLocks:       make(map[string]*sync.Mutex),
+		pools:           make(map[string]*sql.DB),
 	}
 }
 
 func (s *VaultService) WithScheduleSecretStore(store keyring.SchedulePassphraseStore) {
 	s.scheduleSecrets = store
+}
+
+// Close releases any cached interactive MySQL connection pools.
+func (s *VaultService) Close() {
+	s.poolsMu.Lock()
+	defer s.poolsMu.Unlock()
+	for k, db := range s.pools {
+		_ = db.Close()
+		delete(s.pools, k)
+	}
+}
+
+func (s *VaultService) evictConnectionPools(connID string) {
+	prefix := connID + "\x00"
+	s.poolsMu.Lock()
+	defer s.poolsMu.Unlock()
+	for k, db := range s.pools {
+		if strings.HasPrefix(k, prefix) {
+			_ = db.Close()
+			delete(s.pools, k)
+		}
+	}
+}
+
+// getPooledDB returns a warm, reusable *sql.DB pool for interactive SQL console & schema browsing.
+func (s *VaultService) getPooledDB(ctx context.Context, connName, dbName string) (*domain.Connection, *sql.DB, error) {
+	conn, err := s.conns.GetByName(ctx, connName)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	targetDB := strings.TrimSpace(dbName)
+	if targetDB == "" {
+		targetDB = conn.DefaultDB
+	}
+	poolKey := conn.ID + "\x00" + targetDB
+
+	s.poolsMu.Lock()
+	if existing, ok := s.pools[poolKey]; ok {
+		s.poolsMu.Unlock()
+		return conn, existing, nil
+	}
+	s.poolsMu.Unlock()
+
+	pw, err := s.secrets.GetConnectionPassword(conn.ID)
+	if err != nil {
+		pw = ""
+	}
+
+	db, err := compat.OpenMySQLPool(*conn, pw, targetDB)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	s.poolsMu.Lock()
+	if existing, ok := s.pools[poolKey]; ok {
+		s.poolsMu.Unlock()
+		_ = db.Close()
+		return conn, existing, nil
+	}
+	s.pools[poolKey] = db
+	s.poolsMu.Unlock()
+
+	return conn, db, nil
 }
 
 func (s *VaultService) lockConnection(connID string) func() {
@@ -122,6 +193,7 @@ func (s *VaultService) RemoveConnection(ctx context.Context, name string) error 
 	if err != nil {
 		return err
 	}
+	s.evictConnectionPools(conn.ID)
 	if err := s.conns.DeleteByName(ctx, name); err != nil {
 		return err
 	}
@@ -131,12 +203,10 @@ func (s *VaultService) RemoveConnection(ctx context.Context, name string) error 
 }
 
 func (s *VaultService) ListDatabases(ctx context.Context, connName string) ([]domain.DatabaseInfo, error) {
-	_, db, err := s.openConnectionByName(ctx, connName)
+	_, db, err := s.getPooledDB(ctx, connName, "")
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-
 	return compat.DiscoverDatabases(ctx, db)
 }
 

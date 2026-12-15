@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -17,7 +18,9 @@ func newBackupCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 
 	var (
 		connName, formatStr, outDir, fileName, passphrase string
-		databases                                         []string
+		maskFile, maskSalt                                string
+		databases, includeTables, excludeTables           []string
+		maskSpecs                                         []string
 		encrypt                                           bool
 	)
 
@@ -48,6 +51,24 @@ func newBackupCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 				}
 			}
 
+			var maskRules []domain.MaskRule
+			if maskFile != "" {
+				rawRules, err := os.ReadFile(maskFile)
+				if err != nil {
+					return fmt.Errorf("read --mask-file %q: %w", maskFile, err)
+				}
+				if err := json.Unmarshal(rawRules, &maskRules); err != nil {
+					return fmt.Errorf("parse --mask-file %q: %w", maskFile, err)
+				}
+			}
+			for _, spec := range maskSpecs {
+				rule, err := domain.ParseMaskSpec(spec)
+				if err != nil {
+					return err
+				}
+				maskRules = append(maskRules, rule)
+			}
+
 			progressCh := make(chan domain.ProgressEvent, 16)
 			donePrint := make(chan struct{})
 			go func() {
@@ -64,11 +85,15 @@ func newBackupCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 			}()
 
 			rec, summary, err := svc.CreateBackup(cmd.Context(), connName, domain.ExportRequest{
-				Databases:  databases,
-				Format:     format,
-				OutputDir:  outDir,
-				FileName:   fileName,
-				Passphrase: pass,
+				Databases:     databases,
+				IncludeTables: includeTables,
+				ExcludeTables: excludeTables,
+				MaskRules:     maskRules,
+				MaskSalt:      maskSalt,
+				Format:        format,
+				OutputDir:     outDir,
+				FileName:      fileName,
+				Passphrase:    pass,
 			}, progressCh)
 			close(progressCh)
 			<-donePrint
@@ -85,6 +110,9 @@ func newBackupCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 			fmt.Fprintf(p.Out, "  Backup ID:     %s\n", rec.ID)
 			fmt.Fprintf(p.Out, "  Format:        %s (encrypted: %v)\n", summary.Format, summary.Encrypted)
 			fmt.Fprintf(p.Out, "  Tables/Rows:   %d tables, %d rows\n", summary.TablesExported, summary.RowsExported)
+			if summary.MaskedColumns > 0 {
+				fmt.Fprintf(p.Out, "  PII Masking:   %d column(s) masked\n", summary.MaskedColumns)
+			}
 			fmt.Fprintf(p.Out, "  Archive Size:  %s (uncompressed: %s)\n", formatBytes(summary.FileSizeBytes), formatBytes(summary.UncompressedSizeBytes))
 			fmt.Fprintf(p.Out, "  Payload SHA256:%s\n", summary.PayloadSHA256)
 			for _, w := range summary.Warnings {
@@ -96,6 +124,11 @@ func newBackupCmd(svc *app.VaultService, p *Printer) *cobra.Command {
 
 	createCmd.Flags().StringVar(&connName, "conn", "", "Saved connection name (required)")
 	createCmd.Flags().StringSliceVar(&databases, "db", nil, "Database name(s) to back up (required, repeatable)")
+	createCmd.Flags().StringSliceVar(&includeTables, "tables", nil, "Only back up specified table(s) (comma-separated or repeatable)")
+	createCmd.Flags().StringSliceVar(&excludeTables, "exclude-tables", nil, "Exclude specified table(s) from backup")
+	createCmd.Flags().StringArrayVar(&maskSpecs, "mask", nil, "Mask column on export: table.column:strategy[:replacement] (repeatable)")
+	createCmd.Flags().StringVar(&maskFile, "mask-file", "", "Path to JSON array of PII masking rules")
+	createCmd.Flags().StringVar(&maskSalt, "mask-salt", "", "Optional salt for deterministic hash/email masking")
 	createCmd.Flags().StringVar(&formatStr, "format", "mvault", "Backup format: mvault, sql.gz, sql")
 	createCmd.Flags().StringVar(&outDir, "out", "", "Destination directory (defaults to ~/MySQLVault/backups)")
 	createCmd.Flags().StringVar(&fileName, "name", "", "Custom output filename")

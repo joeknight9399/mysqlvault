@@ -2,6 +2,7 @@ package gui
 
 import (
 	"context"
+	"os"
 	"sync"
 
 	"github.com/google/uuid"
@@ -115,6 +116,27 @@ func (b *DesktopBridge) SelectBackupFile() (string, error) {
 	})
 }
 
+func (b *DesktopBridge) SaveQueryExportFile(defaultFilename, content string) (string, error) {
+	if b.ctx == nil {
+		return "", nil
+	}
+	targetPath, err := runtime.SaveFileDialog(b.ctx, runtime.SaveDialogOptions{
+		Title:           "Export Query Results",
+		DefaultFilename: defaultFilename,
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Data Files (*.csv, *.json, *.sql)", Pattern: "*.csv;*.json;*.sql"},
+			{DisplayName: "All Files (*.*)", Pattern: "*.*"},
+		},
+	})
+	if err != nil || targetPath == "" {
+		return "", err
+	}
+	if err := os.WriteFile(targetPath, []byte(content), 0o640); err != nil {
+		return "", err
+	}
+	return targetPath, nil
+}
+
 // --- Connection & Schema Discovery ---
 
 func (b *DesktopBridge) ListConnections() ([]domain.Connection, error) {
@@ -146,8 +168,32 @@ func (b *DesktopBridge) DescribeTable(connName, dbName, tableName string) ([]dom
 	return b.svc.DescribeTable(b.opContext(), connName, dbName, tableName)
 }
 
+func (b *DesktopBridge) BrowseTable(connName string, req domain.TableBrowseRequest) (*domain.TableBrowseResult, error) {
+	return b.svc.BrowseTable(b.opContext(), connName, req)
+}
+
+func (b *DesktopBridge) ApplyTableMutations(connName string, req domain.TableMutationRequest) (*domain.TableMutationResult, error) {
+	return b.svc.ApplyTableMutations(b.opContext(), connName, req)
+}
+
 func (b *DesktopBridge) ExecuteQuery(connName string, req domain.QueryRequest) (*domain.QueryResult, error) {
 	return b.svc.ExecuteQuery(b.opContext(), connName, req)
+}
+
+func (b *DesktopBridge) ListQueryHistory(connName string, savedOnly bool, limit int) ([]domain.QueryHistoryEntry, error) {
+	return b.svc.ListQueryHistory(b.opContext(), connName, savedOnly, limit)
+}
+
+func (b *DesktopBridge) ToggleSaveQuery(id string, saved bool, title string) error {
+	return b.svc.ToggleSaveQuery(b.opContext(), id, saved, title)
+}
+
+func (b *DesktopBridge) DeleteQueryHistory(id string) error {
+	return b.svc.DeleteQueryHistory(b.opContext(), id)
+}
+
+func (b *DesktopBridge) ClearQueryHistory(connName string) error {
+	return b.svc.ClearQueryHistory(b.opContext(), connName)
 }
 
 // --- Asynchronous Backup & Restore ---

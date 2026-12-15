@@ -22,15 +22,21 @@ var systemDatabases = map[string]bool{
 	"sys":                true,
 }
 
-func OpenMySQL(ctx context.Context, conn domain.Connection, password string) (*sql.DB, error) {
+func buildMySQLConfig(conn domain.Connection, password, dbName string) (*mysql.Config, error) {
 	cfg := mysql.NewConfig()
 	cfg.User = conn.Username
 	cfg.Passwd = password
 	cfg.Net = "tcp"
 	cfg.Addr = fmt.Sprintf("%s:%d", conn.Host, conn.Port)
-	cfg.DBName = conn.DefaultDB
+	if dbName != "" {
+		cfg.DBName = dbName
+	} else {
+		cfg.DBName = conn.DefaultDB
+	}
 	cfg.ParseTime = true
 	cfg.Timeout = 10 * time.Second
+	cfg.ReadTimeout = 45 * time.Second
+	cfg.WriteTimeout = 30 * time.Second
 	cfg.Params = map[string]string{"charset": "utf8mb4"}
 
 	tlsName, err := configureTLS(conn)
@@ -39,6 +45,15 @@ func OpenMySQL(ctx context.Context, conn domain.Connection, password string) (*s
 	}
 	if tlsName != "" {
 		cfg.TLSConfig = tlsName
+	}
+
+	return cfg, nil
+}
+
+func OpenMySQL(ctx context.Context, conn domain.Connection, password string) (*sql.DB, error) {
+	cfg, err := buildMySQLConfig(conn, password, conn.DefaultDB)
+	if err != nil {
+		return nil, err
 	}
 
 	db, err := sql.Open("mysql", cfg.FormatDSN())
@@ -57,6 +72,25 @@ func OpenMySQL(ctx context.Context, conn domain.Connection, password string) (*s
 		}
 		return nil, fmt.Errorf("%w: %v", domain.ErrConnectionFailed, err)
 	}
+	return db, nil
+}
+
+// OpenMySQLPool creates a reusable connection pool bound to a specific database without an extra Ping round-trip.
+func OpenMySQLPool(conn domain.Connection, password, dbName string) (*sql.DB, error) {
+	cfg, err := buildMySQLConfig(conn, password, dbName)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrConnectionFailed, err)
+	}
+
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	db.SetConnMaxLifetime(30 * time.Minute)
 	return db, nil
 }
 
@@ -153,55 +187,83 @@ func DiscoverDatabases(ctx context.Context, db *sql.DB) ([]domain.DatabaseInfo, 
 		return nil, err
 	}
 
+	if len(names) == 0 {
+		return []domain.DatabaseInfo{}, nil
+	}
+
+	statsByDB, err := inspectAllDatabasesMetadata(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+
 	results := make([]domain.DatabaseInfo, 0, len(names))
 	for _, dbName := range names {
-		info, err := inspectDatabaseMetadata(ctx, db, dbName)
-		if err != nil {
-			return nil, err
+		if info, ok := statsByDB[dbName]; ok {
+			results = append(results, info)
+		} else {
+			results = append(results, domain.DatabaseInfo{Name: dbName})
 		}
-		results = append(results, info)
 	}
 	return results, nil
 }
 
-func inspectDatabaseMetadata(ctx context.Context, db *sql.DB, dbName string) (domain.DatabaseInfo, error) {
-	query := `
+func inspectAllDatabasesMetadata(ctx context.Context, db *sql.DB) (map[string]domain.DatabaseInfo, error) {
+	const query = `
 		SELECT
+			TABLE_SCHEMA,
 			COUNT(*),
 			COALESCE(SUM(COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)), 0),
 			COALESCE(GROUP_CONCAT(DISTINCT ENGINE), '')
 		FROM INFORMATION_SCHEMA.TABLES
-		WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'`
+		WHERE TABLE_TYPE = 'BASE TABLE'
+		GROUP BY TABLE_SCHEMA`
 
-	var count int
-	var estBytes int64
-	var enginesCSV string
-	if err := db.QueryRowContext(ctx, query, dbName).Scan(&count, &estBytes, &enginesCSV); err != nil {
-		return domain.DatabaseInfo{}, fmt.Errorf("inspect %s metadata: %w", dbName, err)
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("inspect database metadata: %w", err)
 	}
+	defer rows.Close()
 
-	var engines []string
-	hasNonInnoDB := false
-	if enginesCSV != "" {
-		for _, eng := range strings.Split(enginesCSV, ",") {
-			eng = strings.TrimSpace(eng)
-			if eng == "" {
-				continue
-			}
-			engines = append(engines, eng)
-			if !strings.EqualFold(eng, "InnoDB") {
-				hasNonInnoDB = true
+	stats := make(map[string]domain.DatabaseInfo)
+	for rows.Next() {
+		var dbName string
+		var count int
+		var estBytes int64
+		var enginesCSV string
+		if err := rows.Scan(&dbName, &count, &estBytes, &enginesCSV); err != nil {
+			return nil, err
+		}
+		if systemDatabases[strings.ToLower(dbName)] {
+			continue
+		}
+
+		var engines []string
+		hasNonInnoDB := false
+		if enginesCSV != "" {
+			for _, eng := range strings.Split(enginesCSV, ",") {
+				eng = strings.TrimSpace(eng)
+				if eng == "" {
+					continue
+				}
+				engines = append(engines, eng)
+				if !strings.EqualFold(eng, "InnoDB") {
+					hasNonInnoDB = true
+				}
 			}
 		}
-	}
 
-	return domain.DatabaseInfo{
-		Name:           dbName,
-		TableCount:     count,
-		EstimatedBytes: estBytes,
-		StorageEngines: engines,
-		HasNonInnoDB:   hasNonInnoDB,
-	}, nil
+		stats[dbName] = domain.DatabaseInfo{
+			Name:           dbName,
+			TableCount:     count,
+			EstimatedBytes: estBytes,
+			StorageEngines: engines,
+			HasNonInnoDB:   hasNonInnoDB,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return stats, nil
 }
 
 func extractMajorMinor(raw string) string {
